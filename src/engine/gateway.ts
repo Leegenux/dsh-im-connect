@@ -809,13 +809,7 @@ export class ImEngine {
       if (controller?.prompt) return controller
       const remaining = deadline - Date.now()
       if (remaining <= 0) return undefined
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(resolve, Math.min(100, remaining))
-        signal.addEventListener('abort', () => {
-          clearTimeout(timer)
-          resolve()
-        }, { once: true })
-      })
+      await sleepWithSignal(Math.min(100, remaining), signal)
     }
     return undefined
   }
@@ -868,6 +862,7 @@ export class ImEngine {
         // Optional lookup preserves text-only operation on older Hosts. Keep
         // strict lookup so a pending or unloading provider is never invoked.
         const controller = await this.waitForImagePromptController(signal)
+        signal.throwIfAborted()
         if (!controller) throw new ImageInputError('当前 Host 不支持 Chat 图片输入，请升级 DeepSeek Harness。')
         submitted = true
         await controller.prompt({ requestId, sessionId: binding.sessionId, mode: sendMode, content }, signal)
@@ -885,6 +880,7 @@ export class ImEngine {
     } catch (error) {
       try { if (requestId) this.deferred.reject(requestId, !submitted) }
       catch { this.log('[im-delivery] 注入失败记录落盘失败，已暂停本进程恢复') }
+      if (signal.aborted && !submitted) return
       try { reject() } catch { this.log('[im-progress] 注入失败后的进度清理失败') }
       throw error
     }

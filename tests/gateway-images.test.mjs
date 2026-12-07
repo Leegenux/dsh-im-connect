@@ -37,6 +37,27 @@ test('image admission waits for the Chat controller during Host startup', async 
   assert.equal(h.sent.length, 0)
 })
 
+for (const [state, controller] of [['waiting for a controller', null], ['after finding a controller', undefined]]) {
+  test(`unregister silently cancels image admission ${state}`, async t => {
+    const h = setup(t, undefined, controller)
+    const getImpl = h.ctx.reflect._getImpl
+    let imagePrepared = false
+    let checked = false
+    t.mock.method(h.ctx.reflect, '_getImpl', function (name, ...args) {
+      const service = getImpl.call(this, name, ...args)
+      if (name === 'sessionController' && imagePrepared && !checked) {
+        checked = true
+        queueMicrotask(() => h.engine.unregister('account-opaque-123'))
+      }
+      return service
+    })
+    await h.send({ media: [{ kind: 'image', mediaType: 'image/png', get data() { imagePrepared = true; return png } }] })
+    assert.equal(checked, true)
+    assert.equal(h.calls.length, 0)
+    assert.deepEqual(h.sent, [])
+  })
+}
+
 test('image admission ignores an inactive Cordis provider until it becomes active', async t => {
   const h = setup(t)
   const implementation = h.ctx.reflect._getImpl('sessionController', false)
