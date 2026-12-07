@@ -8,7 +8,9 @@
 
   **Connect Feishu, Lark, DingTalk, WeCom, WeChat, QQ, Telegram, Discord, and Slack to local DeepSeek Harness**
 
-  [简体中文](README.md) · [Changelog](CHANGELOG.md) · [QQ reference notes](docs/01-当前工作/I022-QQ直接引用接入/00-迭代总览.md) · [Apache-2.0](LICENSE)
+  [简体中文](README.zh-CN.md) · [English](README.en.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Русский](README.ru.md) · [Português](README.pt.md)
+
+  [Changelog](CHANGELOG.md) · [License](LICENSE)
 
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
   [![npm package](https://img.shields.io/npm/v/%40michengai%2Fdsh-im-connect.svg?label=npm%20package)](https://www.npmjs.com/package/@michengai/dsh-im-connect)
@@ -69,7 +71,7 @@ WeChat is QR-only and DM-only, so the same WeChat account that scanned can talk 
 | 🐦 **Feishu** | ✅ Ready | QR, or App ID / App Secret; QR creates the bot automatically | Feishu account, or a self-built bot with App ID / Secret |
 | 🌐 **Lark** | ✅ Ready | QR, or App ID / App Secret | Lark account, or a self-built bot with App ID / Secret |
 | 💬 **WeChat** | ✅ Ready* | Official iLink QR | Dedicated account recommended; DM only |
-| 🏢 **WeCom** | ✅ Ready | QR (recommended), or Bot ID / Secret | WeCom intelligent bot |
+| 🏢 **WeCom** | ✅ Ready | QR (recommended), or Bot ID / Secret / WebSocket URL | WeCom intelligent bot; supports custom WebSocket URL for on-premise deployments |
 | 🐧 **QQ** | ✅ Ready | QR, or AppID / AppSecret | QQ Open Platform bot, not a personal QQ account |
 | ✈️ **Telegram** | ✅ Ready | Bot Token only | `@BotFather`; do not enable Webhook on the same bot |
 | 🎮 **Discord** | ✅ Ready | Bot Token only | Official Developer Portal bot. Enable the Message Content Intent. The first mention in a text or announcement channel continues in a thread without another mention |
@@ -93,7 +95,7 @@ The receive paths cover WeChat, WeCom, DingTalk, Feishu, Lark, QQ, Telegram, Dis
 
 WeChat, WeCom, DingTalk, Feishu, Lark, QQ, Telegram, Discord, and Slack accept ordinary files through Chat’s upload service for the current session. Send PDFs, documents or spreadsheets for the assistant to process. Format support follows web Chat’s models, tools and file capabilities; uploading does not guarantee that every format can be understood directly.
 
-- Requires the file-upload service on supported hosts (`>=0.2.0-rc.1 <0.3.0-0`). Legacy versions and breaking changes in the `0.3.0` generation are rejected by the version gate. If you still use a `0.1.x` host, install plugin `0.1.78` instead of `@latest`.
+- Requires the file-upload service on supported hosts (`>=0.2.2-rc.1 <0.3.0-0`). Legacy versions and breaking changes in the `0.3.0` generation are rejected by the version gate. If you still use a `0.1.x` host, install plugin `0.1.78`; if using `0.2.0`–`0.2.1`, install `1.0.45` instead of `@latest`.
 - Up to 4 ordinary files per message, totaling 20 MiB. Channel download limits also apply.
 - Files become standard Chat attachments and are submitted with session-specific receipts, rather than local-path text.
 - Private admission and group mention rules remain in force. File captions such as `/new` or “allow” are content, not commands or approval responses.
@@ -202,7 +204,7 @@ For a desktop workbench, download [DSH Codex Desktop](https://github.com/Micheng
 ## Prerequisites
 
 - A working DeepSeek Harness Web installation with `dsh` available in PowerShell.
-- Host compatibility: Full DeepSeek Harness `0.2.x` line (`>=0.2.0-rc.1 <0.3.0-0`), verified with `0.2.0-rc.1`, `0.2.0-rc.2`, `0.2.1-rc.1`–`0.2.1-rc.5`, and `0.2.2-rc.1`, and forwards-compatible with subsequent `0.2.x` RC releases without requiring routine plugin version bumps. Legacy versions and breaking changes in the `0.3.0` generation are rejected by the version gate. If you still use a `0.1.x` host, install plugin `0.1.78` instead of `@latest`.
+- Host compatibility: DeepSeek Harness `>=0.2.2-rc.1 <0.3.0-0`, verified with `0.2.2-rc.1` through `0.2.2-rc.5`, and forwards-compatible with subsequent `0.2.x` RC releases without requiring routine plugin version bumps. Legacy versions and breaking changes in the `0.3.0` generation are rejected by the version gate. If you still use a `0.1.x` host, install plugin `0.1.78`; if using `0.2.0`–`0.2.1`, install `1.0.45` instead of `@latest`.
 - Examples use the `web` profile; replace it with the target profile.
 - Source installation and development require Node.js 22+. npm installation does not require running `npm install` in an arbitrary directory.
 - After install, restart `dsh web` and hard-refresh the browser before opening **Settings → IM Assistant**.
@@ -240,7 +242,7 @@ The configuration output should contain `im-connect`. Restart DSH Web and hard-r
 The plugin follows standard DSH bundle configuration conventions. Options are located at:
 > **Sidebar → Plugins → Click `@michengai/dsh-im-connect`** (the host's `plugins.bundle.config` slot).
 
-Native configuration options are provided here. Their values are persisted in `channels.json` under the plugin's `stateDir` and survive restarts; they are not equivalent Cordis YAML options. `location` and `taskTreeSessions` are managed through this UI, while `onlineUpdate` is also subject to the host lock described below:
+Native configuration options are provided here. Their values are persisted in `channels.json` under the plugin's `stateDir` and survive restarts; they are not equivalent Cordis YAML options. `location` and `taskTreeSessions` are managed through this UI:
 
 ### 1. Entry Location (`location`)
 - **Default**: Settings only (`settings`)
@@ -250,26 +252,89 @@ Native configuration options are provided here. Their values are persisted in `c
   - **Settings only (`settings`)**: Unregisters the sidebar icon (gracefully switching active views if currently open) and retains only the entry in **Settings → IM Assistant**.
 - **Effect**: Clicking the sidebar icon opens the IM Assistant management page directly in the primary workspace with a **960px centered container** (matching host plugin manager conventions). This eliminates vertical scrolling constraints in narrow settings dialogs; state is synchronized live across both entry points.
 
-### 2. Online Updates (`onlineUpdate` / `updater`)
-- **Default**: Enabled (`true`)
-- **Description**: Controls whether the plugin checks for and installs updates from npm.
-- **Effect**:
-  - **Dynamic UI Sync**: Disabling the toggle hides the **Check for updates** button and version badge in the header immediately without requiring a full page reload;
-  - **Endpoint Guard**: When disabled, the update API route returns `HTTP 403` for all check and install requests, preventing unreviewed updates;
-  - **Host / Platform Lock**: For curated plugin indexes (such as VibeDev) or restricted enterprise environments, this can be locked directly via Cordis configuration (bundle patch) without needing UI interaction:
-    ```yaml
-    updater: false # or onlineUpdate: false
-    ```
-    Once configured, the updater is disabled at startup, the update action stays hidden, and the online-update switch is disabled. The host lock takes precedence over the user's choice in `channels.json` and cannot be lifted through the UI. Removing the host lock restores the saved user preference.
-  - **Update Modes**: When a newer release is available, **Update automatically** runs only when the DSH CLI or Desktop update service is available; otherwise, the dialog provides a profile-specific manual command to copy and run.
-
-### 3. Show IM Sessions in Task Tree (`taskTreeSessions`)
+### 2. Show IM Sessions in Task Tree (`taskTreeSessions`)
 - **Default**: Disabled (`false`, hides IM sessions in the workspace task tree by default to keep daily workspaces clean)
 - **Description**: Controls whether messaging channel sessions appear in the official workspace task tree.
 - **Effect**:
   - **Workspace Decluttering**: When disabled, all messaging sessions (including `dsh-im-session-*`, legacy `im:*` prefixes, and active channel session bindings) are automatically filtered out from the official workspace task tree, preventing high-frequency chats from flooding your daily development workspaces;
   - **Channels Tab Preserved**: Filtering applies only to the official workspace tree. All channel sessions remain fully available and accessible at any time under the sidebar's **Channels** tab;
   - **Lightweight Pipeline Collaboration**: Implemented via the `NativeTabRegistry.sessionFilters` inter-plugin protocol without invasive host hijacking. Toggling takes effect immediately and interoperates smoothly with Automation and Archive Manager. Non-supporting host shells degrade gracefully with a one-time warning.
+
+### 3. Telegram group trigger policy (`mentionPolicy` / `freeChatGroups`)
+- **Default**: `addressed` — in groups the bot only reacts to an @mention, a reply to it, or a direct message.
+- **What it does**: to let a group chat with the bot without @mentioning it, configure the trigger policy directly in **Settings → IM Assistant → Telegram Account Details**, or in `channels.json`:
+  - **Scenario A (specific groups only)**: configure `freeChatGroups` only; other groups keep default:
+    ```json
+    {
+      "channels": {
+        "<account id>": {
+          "config": {
+            "freeChatGroups": "-1001234567890, -5496760438"
+          }
+        }
+      }
+    }
+    ```
+  - **Scenario B (all groups)**: configure `mentionPolicy` as `always` (no need to configure `freeChatGroups` in this mode):
+    ```json
+    {
+      "channels": {
+        "<account id>": {
+          "config": {
+            "mentionPolicy": "always"
+          }
+        }
+      }
+    }
+    ```
+  - Both only decide whether a message reaches the agent — direct-message admission, tool approvals and command permissions are unchanged.
+- **Platform prerequisite**: with Telegram privacy mode the bot only receives mentions, replies and commands. Make the bot a group administrator, or run `setprivacy` → `Disable` in @BotFather, so plain group messages reach the plugin.
+- **UI**: configure visually by expanding Telegram account details in **Settings → IM Assistant** with policy select and group ID inputs.
+- **How to find Group IDs**:
+  - **Option 1 (Recommended)**: Open Telegram Web in your browser, enter the group, and copy the address bar URL (e.g. `https://web.telegram.org/a/#-1001234567890` or private group link `https://t.me/c/1234567890`). You can paste it directly into the input field;
+  - **Option 2**: Send any message in the group, forward it to a query bot (such as `@userinfobot`), and copy the chat `Id` (starts with a minus sign);
+  - **Option 3**: Call `https://api.telegram.org/bot<TOKEN>/getUpdates` directly in your browser and check `"chat":{"id": -100xxxxxxxxxx}`.
+
+### 4. Collapsible thinking message (`thinkingDisplay`)
+- **Default**: off (`mode: 'off'`).
+- **What it does**: when enabled, the model's reasoning is presented in an expandable form:
+  - **Telegram**: collapsible thinking is disabled, including for existing `collapsed` configurations. The thinking progress indicator and final answer remain available.
+  - **Feishu / Lark**: sent as an official native thinking-process bubble (`/open-apis/im/v1/message_cot`) for direct messages and main chat; seamlessly falls back to a collapsible card (`collapsible_panel`) within group message threads or when the tenant lacks native CoT permission, preventing reasoning from leaking outside threads.
+- **Example** (plugin config slot):
+  ```yaml
+  thinkingDisplay:
+    mode: collapsed   # off | collapsed
+    minChars: 120     # only send once this many characters accumulated
+    intervalMs: 2000  # minimum interval between refreshes
+    maxChars: 3500    # per-message cap; longer text is truncated and noted (native streaming CoT channels like Feishu use dedicated 64K budget)
+  ```
+- **Channel and UI support**: implemented for Feishu and Lark; can be enabled in **Settings → IM Assistant → Account Details** by selecting **Collapsed** in the **Show thinking process** dropdown. Other channels ignore the setting and keep the existing status line.
+- **Boundaries and privacy**: collapsing is client-side display, not access control; everyone who can read the group message can expand the reasoning. Enable only where sharing reasoning is intentional. Thinking is not counted as final-answer delivery or included in automatic recovery.
+- **Resources and lifecycle**: off/unsupported channels retain no raw reasoning. When enabled, each turn retains at most the channel capacity (4096 UTF-16 units by default, 65536 for Feishu native CoT) as a bounded prefix plus a scalar character count. Pending refreshes coalesce to the latest snapshot; cancellation, rebinding, muting, unloading and turn replacement prevent stale output.
+- **Ranges**: `minChars` 0–4096 (also applied on final), `intervalMs` 1000–60000, `maxChars` 200–4096. Finite out-of-range values are clamped, nonfinite values use defaults. HTML escaping, labels, wrappers and truncation notes all fit the budget without splitting emoji surrogate pairs.
+- **Fallback**: only a definite HTML entity rejection switches to plain text, which persists for later edits in that turn. Unknown network outcomes, authentication failures and rate limits do not trigger a format-switch resend.
+
+### 5. Feishu thread session isolation (`threadSessions`)
+- **Default**: disabled (`false`)
+- **Description**: When enabled, message threads in Feishu group chats maintain independent sessions and conversation context bounded by their root message ID. When disabled, all threads share the main group session context.
+- **UI Configuration**: Configure **Thread session isolation** directly in **Settings → IM Assistant → Feishu / Lark Account Settings** (select **Isolated sessions**); takes effect dynamically via account restart upon saving.
+- **Example** (account or plugin configuration):
+  ```json
+  {
+    "threadSessions": "true"
+  }
+  ```
+
+### 6. WeCom custom WebSocket URL (`wsUrl`)
+- **Default**: official default (`wss://openws.work.weixin.qq.com`)
+- **Description**: Configure a custom WebSocket URL for on-premise or private deployments; leave blank to fall back to the official default.
+- **UI Configuration**: Enter the **WebSocket URL** in the manual credentials form when adding an account, or inspect, modify, or clear it anytime in the account settings panel. Changes reconnect automatically upon saving.
+- **Example** (account configuration):
+  ```json
+  {
+    "wsUrl": "wss://custom.wecom.internal/ws"
+  }
+  ```
 
 ## Usage
 
@@ -297,6 +362,8 @@ Open **Settings → IM Assistant**, select **Add account** under the target chan
 | Approve a stranger DM | Open **Settings → IM Assistant** and approve or deny the pending request | Affects DM access only |
 | Answer an interactive question | Reply with an option number or text; separate multiple choices with commas, or enter a custom answer | Multiple questions arrive in order; only the initiating user can answer in a group |
 | Approve a tool | Reply `Approve` / `Deny` or `批准` / `拒绝` in a DM | Also accepts `yes` / `no` / `allow` / `reject`; group replies cannot grant |
+| Feishu thread isolation | Open Settings on the Feishu / Lark account row and toggle Thread session isolation | Group message threads maintain isolated sessions and context; disabled by default (shares group context) |
+| Silent reply protocol | Include `NO_REPLY` or `<<<NO_REPLY>>>` in the model output | When the agent determines no reply is required, the plugin silently finishes the turn without sending fallback notice cards |
 | Review on the web | Open the workspace **Channels** tab | IM sessions never appear under **Tasks** |
 
 After `/workspace`, `/new` and continuing after archiving the current session keep the selected workspace and use the account model, Agent preset, and permission preset. `/session` and `/fork` preserve the original session configuration.
@@ -307,13 +374,55 @@ Explicitly binding a session with `/session` restores its output, including when
 
 DingTalk replies prefer official AI Card streaming. If card creation fails, plain text preserves line breaks; code fences and list markers remain literal. QQ replies use official markdown and keep headings, bold text, links, and tables; only a platform rejection falls back to plain text (where tables become lists). Telegram replies are sent as Rich Messages with Markdown so headings, bold text, and tables render, falling back to plain text when that method is unavailable; do not enable Webhook on the same bot. Feishu normal replies also use card Markdown, so headings and tables render; cards are split so none holds more than five tables, with a plain-text fallback. Long replies split with structure awareness: table chunks repeat the header, code fences are re-closed, and the `(n/m)` marker only prefixes prose chunks. `/help` is grouped as getting around / sessions and workspaces / models and reasoning / tasks and delivery, with one entry per feature and the usable aliases marked; group titles are bold while the rest of the command copy stays plain text, which keeps them scannable on a phone. Discord renders headings, bold text, code, and lists on the client but has no Markdown tables, and mobile clients cannot scroll horizontally, so pipe tables become a vertical block per row (first two columns as a bold title, remaining columns as `header: value`). Everything else is sent verbatim. Do not configure a Discord Interactions Endpoint URL, or button clicks will not arrive through the Gateway. Slack also has no Markdown tables and no `#` headings, so outgoing text is converted to mrkdwn: headings become a bold whole line, tables become the same vertical block, `**bold**` becomes `*bold*`, and links become `<url|label>`, while code fences stay untouched.
 
+### Feishu threads & interactive cards
+
+- **Accurate thread replies**: When replying to specific messages or threads in Feishu group chats, the assistant precisely invokes Feishu's `reply` API targeting the root message ID, eliminating fallback drops into the group lobby.
+- **Card message extraction**: Supports parsing Feishu interactive card content (recursively extracting text, buttons, and Markdown elements) with automatic safe truncation to prevent data loss.
+- **In-thread card button callbacks**: Interactive card button clicks within a thread preserve full original thread context, ensuring approvals and option selections resolve inside the correct thread.
+
+### Silent reply protocol (`NO_REPLY`)
+
+In group chats or automated workflows, when the agent decides no user-visible response is needed (e.g. routine background check passing, scheduled job completion, or mentions where speaking is unnecessary):
+- The model outputs `NO_REPLY` or `<<<NO_REPLY>>>` (either standalone or as a trailing marker).
+- The gateway detects the silent marker and finishes the turn silently, fully suppressing the "Processing completed with no deliverable result" placeholder card to keep chats clean.
+
 ### Telegram topic naming
 
 Telegram topics are automatically named once from the first non-fallback session title; later conversation titles do not keep changing the topic name. `/rename <title>` explicitly synchronizes the topic name. Ordinary chats are unaffected. The bot needs permission to rename the topic.
 
+- Each Telegram account has its own **Automatically sync topic names** setting under Settings → IM Assistant → Telegram account. Turning it off stops automatic renames for that account only (DSH session titles keep updating); when enabled, choose **First title only** or **Follow latest**. Accounts without an explicit setting, including newly created accounts, keep inheriting the plugin `topicNaming` configuration (default `once`); leaving this control untouched during setup does not save an override. The account setting applies to that account only and takes effect immediately without reconnecting, reloading, or restarting.
+- The account policy overrides the plugin configuration; explicit `/rename` remains available even when automatic naming is off. `/topicname` queries and `/topicname on|off` use the currently resolved account policy, and `/topicname on` does not enable an account-level `off`. Manual-rename locks still take precedence over automatic naming.
 - `/topicname` shows this topic's policy and lock state. `/topicname off` locks automatic naming; `/topicname on` unlocks it. With the default policy, unlocking allows the next valid title to name the topic again.
 - The plugin configuration `topicNaming` accepts `once` (default), `follow` (follow valid titles), or `off` (disable automatic naming). `/topicname on` does not override global `off`. Explicit `/rename` remains available regardless of automatic naming settings.
 - A manual rename event in a group forum locks automatic naming. Private topics cannot rely on that event for manual rename detection; use `/topicname off`. Naming and lock state persist across restarts in `topic-titles.json` under the state directory.
+- The policy is resolved each time an automatic rename actually runs: after saving a new setting, queued renames observe the new policy. A platform request already in flight cannot be unsent, so it may still finish a rename under the previous policy.
+
+### Topic opening persistence (cross-plugin service)
+
+Tools that create a topic usually send an opening message through the Bot API first; that message never enters DSH. The plugin exposes the read-only cordis service `imTopicContext` for this. Any plugin can call `ctx.get('imTopicContext')` — no `inject` is required, so a caller's tool keeps working even while im-connect is unloaded.
+
+```ts
+const receipt = await ctx.get('imTopicContext').seedOpening({
+  channelId: 'telegram',
+  chatId: '-1001234567890:77', // IM session key: <chat id>:<thread id>
+  title: 'New topic',           // optional; defaults to chatId as the session title
+  text: 'Hello from the bot',   // required
+  messageId: 42,                // optional; Telegram receipt when the send succeeded
+})
+// => { sessionId: 'dsh-im-session-…', persisted: true }
+```
+
+Semantics and boundaries:
+
+- **No model call, no reply, no `turn/start` / `turn/end`.** The service only calls the host `Agent.inject()`, which puts the message into the `next-step` inbox and durably records `agent/inbox/spliced`. When the next real turn starts, the host admits it as a `user/message` after the system prompt and before the real user message, so it becomes model-visible persistent context without being counted as a model turn by the goal/round driver, stats, or background jobs.
+- **Not a new user instruction.** The message source is always `{ kind: 'im-topic-opening' }` and the body carries a quotation marker saying it is the bot's earlier topic opening, not a user instruction.
+- **No delivery.** The service never calls a channel send API, and the IM Connect gateway never sends `user/message` back to the chat, so no duplicate Telegram message appears.
+- **Idempotency is decided by the session log.** Each `channelId + chatId` has exactly one opening; the message id is derived deterministically from both (`im-topic-opening-<hash>`). Every call first reads the session log of the current chat mapping (admitted `user/message` plus the folded inbox): the same id with the same text only re-confirms durability and never injects twice; a different text returns `persisted: false, conflict: 'opening-exists'` without overwriting. `topic-openings.json` only remembers what was written for a topic — it is not the source of truth for durability, and the session log self-heals when that file is lost.
+- **Separate receipt fields.** `sessionId` is the current mapping's session; `persisted` is `true` only when the injection succeeded and the host `sessions.flush()` **explicitly returns `true`** (at least one durability listener completed). A missing `sessions.flush`, a `false` return or a rejection all report `persisted: false`. Failures carry a `reason` and a Chinese `message`: `channel-disabled`, `archived`, `session-busy`, `bind-failed`, `unsupported` (host lacks `Agent.inject`), `session-unavailable`, `inject-failed`, `flush-failed` (retry later), `opening-exists`.
+- **Public boundary.** `chatId` must be a Telegram topic `"<negative group id>:<thread id>"` (for example `-1001234567890:77`); General (`thread=1`) is not a separate topic session and is rejected. The channel guard only admits enabled accounts whose platform is `telegram`; invalid input throws `TypeError` instead of creating an arbitrary session.
+- **Cancellation and timeout.** `seedOpening(input, { signal })` honours cancellation after queueing and before injection; once `flush()` has started it is never withdrawn, and the durable result is whatever that flush returns. A caller that times out should mark the outcome as pending verification instead of asserting it was not written.
+- **Frozen receipt contract.** The `reason` set and `message` texts are a cross-plugin contract; changing them requires updating callers: `channel-disabled` / `archived` / `session-busy` / `bind-failed` / `unsupported` / `session-unavailable` / `inject-failed` / `flush-failed` / `opening-exists`. `channel-disabled`, `archived` and `unsupported` are permanent failures; `flush-failed` and `session-busy` may be retried later.
+- **No rotation and late backfill.** A topic that already has history follows the current chat mapping: `ensure` resumes it in place and never rotates. An archived or otherwise unrecoverable session returns `archived` / `session-unavailable` and never spawns a replacement session; only a vanished mapping is treated as a new topic. While the session is running a turn, the service returns `session-busy` so the caller retries when idle instead of the injection being consumed by the current step — so do not backfill from the target topic's own session (it is necessarily running); use the web Chat or another idle session. The opening first enters the session inbox and only becomes model-visible history on the next real turn, so callers should say “written to the session inbox; visible to the model on the next real turn” rather than implying the history already shows it.
 
 ### Segmented replies
 
@@ -444,7 +553,8 @@ Sidebar tests read the built `lib/client.js`; run `npm run build` before invokin
 Delivery tracking starts with ordinary IM messages received after this feature is enabled. If the original result is saved but sending has not started, its final text and completion status can be recovered after reconnecting or restarting. Questions, tools, approvals, and files are never replayed. Messages handled by earlier plugin versions are not recovered retroactively.
 
 - Telegram, Discord, Slack, Feishu/Lark, and WeCom can attempt background delivery using a stable chat destination. DingTalk, QQ, and WeChat wait for a new message in the original chat to refresh the reply channel. Connection, expiry, and platform quotas still apply.
-- When sending was attempted but delivery is unconfirmed, automatic resend pauses. Use `/delivery` to check records, then `/delivery retry <record-ID>` if you want to resend. This may duplicate text you already received. View files in the original session on the web.
+- New Telegram messages and file uploads are retried only when the platform explicitly rejects them due to rate limiting. Network failures, timeouts and server errors may mean delivery succeeded, so they are not automatically resent. Edits to an existing message can retry temporary errors using its known message ID. A shared cooldown prevents stream finalization, format fallbacks and outer recovery from bypassing rate limits.
+- When attempted delivery remains unconfirmed, automatic resend pauses. Use `/delivery` to check records, then `/delivery retry <record-ID>` if you want to resend. This may duplicate text you already received. View files in the original session on the web.
 - Records and resend actions are scoped to the original sender in the current chat, subject to admission and command permissions. Disabling an account, changing the session binding, or changing access pauses recovery. Restore the original binding and access before retrying manually.
 - Recovery is available for 7 days per record, with at most 1,000 records. Delivered and definitively rejected records are removed first when capacity is reached; expired records are cleaned up when a new message arrives. Background checks run in batches every 30 seconds. Unreadable history or unfinished tasks remain pending. Recovery does not resume task execution.
 

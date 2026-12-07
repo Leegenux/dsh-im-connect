@@ -11,6 +11,10 @@ export declare class MessageProgress {
     private terminal;
     private releaseTyping?;
     private readonly expiry;
+    /** 状态表情的预算由渠道声明：冷连接下的首次请求会明显慢于热连接。 */
+    private readonly reactionTimeoutMs;
+    /** 终态可以用更长的预算，等过平台一次几十秒的限流冷却；中间态不值得等。 */
+    private readonly finalTimeoutMs;
     constructor(channel: ChannelAdapter, message: ImMessage, host: {
         get(name: string): unknown;
     }, log: (line: string) => void, initial?: 'queued' | 'processing');
@@ -21,12 +25,15 @@ export declare class MessageProgress {
     settled(): Promise<void>;
     private transition;
 }
+/** 提取宿主模型回合结束时附带的错误诊断信息，供渠道在失败通知中透传。 */
+export declare function extractErrorDetail(error: unknown): string | undefined;
 export interface TurnCompletion {
     sessionId: string;
     turn: number;
     items: MessageProgress[];
     status: 'completed' | 'empty' | 'error' | 'cancelled' | 'delivery-failed';
     reasonKind?: string;
+    errorDetail?: string;
 }
 /**
  * 一次回复投递的收口信号。

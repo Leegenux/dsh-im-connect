@@ -43,6 +43,8 @@ export declare const commandEnglish: {
     readonly "\u7B2C {0} \u6B65": "Step {0}";
     readonly "\uD83E\uDDE0 \u601D\u8003\u4E2D\u2026": "🧠 Thinking…";
     readonly "\uD83E\uDDE0 \u601D\u8003\u4E2D\u2026 {0} \u5B57": "🧠 Thinking… {0} chars";
+    readonly "\uD83E\uDDE0 \u601D\u8003\u4E2D\u2026 \u00B7 {0} \u5B57": "🧠 Thinking… · {0} chars";
+    readonly "\uD83E\uDDE0 \u601D\u8003\u8FC7\u7A0B \u00B7 {0} \u5B57": "🧠 Thought process · {0} chars";
     readonly "\u4E5F\u53EF\u4F7F\u7528 /reasoning id:\u7B49\u7EA7ID\uFF1B\u5E8F\u53F7 15 \u5206\u949F\u5185\u6709\u6548\u3002": "You can also use /reasoning id:effort-ID. List numbers are valid for 15 minutes.";
     readonly "\u7528\u6CD5\uFF1A/menu [sessions|workspaces|models|presets|reasoning] [\u9875\u7801]": "Usage: /menu [sessions|workspaces|models|presets|reasoning] [page]";
     readonly "\u9009\u62E9\u5DF2\u8FC7\u671F\uFF0C\u6216\u4F1A\u8BDD\u3001\u6A21\u578B\u5DF2\u53D8\u5316\u3002\u8BF7\u53D1\u9001 /reasoning \u91CD\u65B0\u9009\u62E9\u3002": "This selection expired, or the session or model changed. Send /reasoning to choose again.";
@@ -73,7 +75,7 @@ export declare const commandEnglish: {
     readonly "\u63A5\u4E0B\u6765\u53EF\u4EE5\uFF1A": "Next steps:";
     readonly "\u6682\u65E0\u53EF\u9009\u9879\uFF0C\u53EF\u8FD4\u56DE\u83DC\u5355\u9009\u62E9\u5176\u4ED6\u64CD\u4F5C\u3002": "No options are available. Return to the menu for other actions.";
     readonly "\u70B9\u51FB\u6309\u94AE\u6216\u53D1\u9001\u5BF9\u5E94\u547D\u4EE4\uFF1B\u6309\u94AE 15 \u5206\u949F\u5185\u6709\u6548\uFF0C\u666E\u901A\u6587\u5B57\u7EE7\u7EED\u804A\u5929\u3002": "Click a button or send its command. Buttons are valid for 15 minutes; ordinary text continues the conversation.";
-    readonly "\u5F53\u524D DSH \u4E0D\u652F\u6301 Chat \u6587\u4EF6\u8F93\u5165\uFF0C\u8BF7\u5347\u7EA7\u5230 0.1.5-rc.1 \u6216\u66F4\u65B0\u7684\u517C\u5BB9\u7248\u672C\u540E\u91CD\u65B0\u53D1\u9001\u3002": "This DSH version does not support Chat file input. Upgrade to 0.1.5-rc.1 or a newer supported version and resend.";
+    readonly "\u5F53\u524D DSH \u4E0D\u652F\u6301 Chat \u6587\u4EF6\u8F93\u5165\uFF0C\u8BF7\u5347\u7EA7\u5230 0.2.2-rc.1 \u6216\u66F4\u65B0\u7684\u517C\u5BB9\u7248\u672C\u540E\u91CD\u65B0\u53D1\u9001\u3002": "This DSH version does not support Chat file input. Upgrade to 0.2.2-rc.1 or a newer supported version and resend.";
     readonly "\u4E00\u6B21\u6700\u591A\u53D1\u9001 4 \u4E2A\u6587\u4EF6\uFF0C\u7D2F\u8BA1\u4E0D\u8D85\u8FC7 20 MiB\u3002": "Send up to 4 files at a time, totaling no more than 20 MiB.";
     readonly "\u6587\u4EF6\u8F93\u5165\u5931\u8D25\uFF0C\u6574\u6761\u6D88\u606F\u672A\u63D0\u4EA4\u3002\u8BF7\u68C0\u67E5\u6587\u4EF6\u5927\u5C0F\u548C\u683C\u5F0F\u540E\u91CD\u65B0\u53D1\u9001\uFF0C\u6216\u5728\u7F51\u9875 Chat \u4E0A\u4F20\u3002": "File input failed; the message was not submitted. Check the size and format and resend, or upload in web Chat.";
     readonly "\u5DF2\u62D2\u7EDD\u3002": "Rejected.";
@@ -136,6 +138,7 @@ export declare const commandEnglish: {
     readonly '\u5F53\u524D\u8BDD\u9898\u5DF2\u9501\u5B9A\uFF0C\u4E0D\u518D\u81EA\u52A8\u547D\u540D\u3002': "This topic is locked; automatic naming is disabled.";
     readonly '\u5F53\u524D\u8BDD\u9898\u5DF2\u89E3\u9664\u9501\u5B9A\uFF0C\u540E\u7EED\u6309 {0} \u7B56\u7565\u81EA\u52A8\u547D\u540D\u3002': "This topic is unlocked; future automatic naming uses the {0} policy.";
     readonly '\u5168\u5C40\u8BDD\u9898\u81EA\u52A8\u547D\u540D\u5DF2\u5173\u95ED\uFF0C\u89E3\u9664\u9501\u5B9A\u4E0D\u4F1A\u5F00\u542F\u81EA\u52A8\u547D\u540D\u3002': "Automatic topic naming is disabled globally; unlocking does not enable it.";
+    readonly '\u8BE5\u8D26\u53F7\u7684\u8BDD\u9898\u81EA\u52A8\u547D\u540D\u5DF2\u5173\u95ED\uFF0C\u89E3\u9664\u9501\u5B9A\u4E0D\u4F1A\u5F00\u542F\u81EA\u52A8\u547D\u540D\u3002': "Automatic topic naming is disabled for this account; unlocking does not enable it.";
     readonly '\u8BDD\u9898\u547D\u540D\u7B56\u7565\uFF1A{0}\uFF1B\u5DF2\u547D\u540D\uFF1A{1}\uFF1B\u5DF2\u9501\u5B9A\uFF1A{2}': "Topic naming policy: {0}; named: {1}; locked: {2}";
     readonly '/topicname [on|off] \u2014 \u67E5\u8BE2\u6216\u5F00\u5173\u5F53\u524D\u8BDD\u9898\u7684\u81EA\u52A8\u547D\u540D': "/topicname [on|off] — Check or toggle automatic naming for this topic";
     readonly '/rename \u65B0\u540D\u79F0 \u2014 \u7ED9\u5F53\u524D\u4F1A\u8BDD\u6539\u540D': "/rename new-name — Rename the current session";

@@ -82,8 +82,12 @@ for (const mode of ['normal', 'edit-failed', 'tail-failed']) test(`Telegram 长�
     // 这组用例验的是纯文本长回复的交付语义，声明富文本方法不存在，走 fallback。
     if (body.rich_message) return Response.json({ ok: false, error_code: 404, description: 'Not Found' })
     if (text === '…') return Response.json({ ok: true, result: { message_id: 1 } })
-    if ((mode === 'edit-failed' && String(url).endsWith('editMessageText')) || (mode === 'tail-failed' && delivered.length === 1)) {
-      return Response.json({ ok: false, description: 'mock rejected' })
+    if (mode === 'edit-failed' && String(url).endsWith('editMessageText')) {
+      // Only a definitively uneditable placeholder permits a new-message fallback.
+      return Response.json({ ok: false, error_code: 400, description: "Bad Request: message can't be edited" })
+    }
+    if (mode === 'tail-failed' && delivered.length === 1) {
+      return Response.json({ ok: false, error_code: 403, description: 'mock rejected' })
     }
     delivered.push(text)
     return Response.json({ ok: true, result: { message_id: 1 } })
@@ -97,4 +101,24 @@ for (const mode of ['normal', 'edit-failed', 'tail-failed']) test(`Telegram 长�
     assert.equal(delivered.join(''), text)
     assert.ok(delivered.every(part => [...part].length <= 4000 && !part.includes('\uFFFD')))
   }
+})
+
+test('Telegram 回复流收口可完整送达包含模型诊断原因的长错误通知', async t => {
+  t.after(() => mock.restoreAll())
+  const sentPayloads = []
+  mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(init.body)
+    sentPayloads.push({ url: String(url), body })
+    if (body.rich_message) return Response.json({ ok: false, error_code: 404, description: 'Not Found' })
+    return Response.json({ ok: true, result: { message_id: 42 } })
+  })
+
+  const channel = createTelegramChannel({ token: 'test' }, () => {})
+  const stream = await channel.beginReply('1')
+  const failureNotice = '本次处理失败，已返回的内容保留。请查看会话状态，或补充要求后重试。\n\n原因：Encountered invalidated oauth token for user, failing request pi-ai diagnostics.'
+  await stream.finish(failureNotice)
+
+  const deliveredTexts = sentPayloads.map(p => p.body?.text).filter(Boolean)
+  assert.ok(deliveredTexts.some(text => text.includes('Encountered invalidated oauth token for user, failing request pi-ai diagnostics.')))
+  assert.ok(deliveredTexts.some(text => text.includes('原因：')))
 })

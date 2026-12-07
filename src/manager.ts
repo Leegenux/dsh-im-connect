@@ -9,6 +9,7 @@ import { connectionState, type ConnectionState } from './channels/connection-sta
 import { type DiagnosticCheck, DiagnosticError, probe } from './channels/diagnostics.js'
 import { fileOperation } from './engine/abort.js'
 import { parseAdditionalImageHosts } from './channels/image-host-policy.js'
+import { parseChatIdList } from './channels/mention-policy.js'
 import { CHANNEL_META, CHANNEL_ORDER, channelSupportsSegmentReply, supportsQr } from './channels/meta.js'
 import { PairingHub } from './channels/qr/hub.js'
 import type { ChannelId, SessionRecord } from './engine/session-id.js'
@@ -17,17 +18,46 @@ import { createFileVault, createServiceVault, credentialRef, type CredentialServ
 import { ImEngine } from './engine/gateway.js'
 import { SeenStore } from './engine/seen-store.js'
 import { clearWeixinLogin, persistWeixinLogin, readLegacyWeixinBotToken, readWeixinAllowedUserId } from './channels/weixin.js'
+import { validateWecomWsUrl } from './channels/wecom.js'
 import { normalizeAssistantModel, normalizePermission, normalizeWorkspacePath, type AssistantModel, type PermissionPreset } from './engine/assistant-settings.js'
 import type { ChannelAdapter, EngineConfig, ImMessage, SendMode } from './engine/types.js'
 import { KeyedSerialQueue } from './engine/keyed-queue.js'
 import { backupCorruptFileSync, writeFileAtomicSync } from './engine/atomic-file.js'
+import { normalizeTopicMode, type TopicMode } from './engine/topic-title.js'
 import { sameWorkspacePath } from './engine/workspace-path.js'
 
 export const API_CLIENT_HEADER = 'x-dsh-im-connect-client'
 const MAX_API_BODY_BYTES = 1024 * 1024
 const ACCOUNT_REMARK_LIMIT = 40
+/** 启动失败后的自动重连退避：首轮 5s 起，逐轮翻倍，封顶 5 分钟。 */
+const RECONNECT_BASE_MS = 5_000
+const RECONNECT_MAX_MS = 300_000
 
 type ChannelProxyMode = 'inherit' | 'direct' | 'custom'
+type ThinkingDisplayMode = 'off' | 'collapsed'
+
+/**
+ * 自动重连退避：指数增长并带 ±20% 抖动。
+ * 抖动是必要的——多个账号在同一轮宿主重载里同时失败时，不能让它们锁步重连。
+ */
+export function reconnectDelayMs(attempt: number, random: () => number = Math.random): number {
+  const step = Math.min(Math.max(1, Math.floor(attempt)), 16)
+  const base = Math.min(RECONNECT_BASE_MS * 2 ** (step - 1), RECONNECT_MAX_MS)
+  return Math.round(base * (0.8 + random() * 0.4))
+}
+
+/** Only exact negative Telegram group IDs are accepted; never silently discard invalid entries. */
+function normalizeFreeChatGroups(input: unknown): string[] | undefined {
+  // HTTP input is already bounded by MAX_API_BODY_BYTES; retain at most 100 unique IDs.
+  if (!Array.isArray(input)) return undefined
+  const groups = new Set<string>()
+  for (const value of input) {
+    if (typeof value !== 'string' || !/^-[1-9]\d{0,19}$/.test(value.trim())) return undefined
+    groups.add(value.trim())
+    if (groups.size > 100) return undefined
+  }
+  return [...groups]
+}
 
 const PROXY_SUPPORTED_PLATFORMS = new Set<ChannelId>(['telegram', 'discord'])
 function supportsProxy(platform: ChannelId): boolean {
@@ -180,6 +210,10 @@ export interface ChannelState {
   permission?: PermissionPreset
   commandPermissions?: CommandPermissions
   privateAccess?: 'approved' | 'all'
+  /** Undefined preserves legacy adapter configuration; [] explicitly disables bypass. */
+  freeChatGroups?: string[]
+  /** Undefined follows the existing plugin-level thinking configuration. */
+  thinkingDisplayMode?: ThinkingDisplayMode
   /** 普通消息的默认发送方式；缺省为排队发送。 */
   sendMode?: SendMode
   /** 分段回复：覆盖插件级默认值；缺省时跟随插件配置。 */
@@ -190,6 +224,8 @@ export interface ChannelState {
   segmentDelayMaxSecs?: number
   /** 空闲新开会话分钟数：缺省为 0 表示关闭。 */
   sessionIdleMinutes?: number
+  /** 平台话题自动命名策略；缺省跟随插件全局 topicNaming。仅 Telegram 账号使用。 */
+  topicNaming?: TopicMode
   lastCheckedAt?: string
 }
 
@@ -211,6 +247,10 @@ export interface AccountView {
   permission: PermissionPreset
   commandPermissions: CommandPermissions
   privateAccess: 'approved' | 'all'
+  freeChatGroups: string[]
+  /** Legacy all-group bypass remains effective until an explicit selected-group save. */
+  legacyAllGroupsBypass: boolean
+  thinkingDisplayMode: ThinkingDisplayMode
   sendMode: SendMode
   segmentReply: boolean
   /** 该渠道是否已开放分段回复；未开放的渠道不展示开关。 */
@@ -219,9 +259,14 @@ export interface AccountView {
   segmentDelayMaxSecs: number
   /** 空闲新开会话分钟数：0 表示关闭。 */
   sessionIdleMinutes: number
+  /** 该账号生效的话题命名策略；非 Telegram 账号不开放此能力，固定为 off。 */
+  topicNaming: TopicMode
   proxyMode: ChannelProxyMode
   proxyConfigured: boolean
   proxyUrl?: string
+  mentionPolicy?: 'addressed' | 'always'
+  threadSessions?: boolean
+  wsUrl?: string
   lastCheckedAt?: string
 }
 
@@ -247,6 +292,16 @@ export interface ChannelView {
   total: number
 }
 
+export interface ChannelSessionGroup {
+  /** 兼容期平台标识（供旧客户端按平台聚合），多账号时平台内各账号实例共享；后续大版本迁移后将统一为 accountId */
+  id: string
+  /** 账号唯一实例 ID */
+  accountId: string
+  platform: ChannelId
+  label: string
+  sessions: SessionRecord[]
+}
+
 interface PendingRequest {
   userId: string
   username?: string
@@ -268,7 +323,6 @@ interface Persisted {
   permission?: PermissionPreset
   entryLocation?: EntryLocation
   sidebarEntry?: boolean
-  onlineUpdate?: boolean
   taskTreeSessions?: boolean
 }
 
@@ -289,12 +343,15 @@ export class ChannelManager {
   private readonly stateDir: string
   private readonly sessions: SessionMapStore
   private readonly engine: ImEngine
+  /** 跨插件入口：话题开场白持久化（不投递、不启动回合）。 */
+  get topicContext(): ImEngine['topicContext'] {
+    return this.engine.topicContext
+  }
   private readonly vault: CredentialVault
   private readonly pairing: PairingHub
   private readonly log: (line: string) => void
   private readonly ctx: Context
   private readonly engineConfig: EngineConfig
-  private readonly hostUpdateDisabled: boolean
   private store: Persisted = { channels: {}, allowlist: {}, pending: {} }
   private readonly running = new Map<string, ChannelAdapter>()
   private readonly proxyUrlCache = new Map<string, string>()
@@ -304,12 +361,15 @@ export class ChannelManager {
   private apiDisposers: Array<() => void> = []
   // dispose 后阻止 initEnabled/startOne 再拉起渠道，避免插件重载时新旧双实例并存
   private disposed = false
+  // 启动失败后的自动重连：每个渠道一条退避定时器，成功后连同计数一起清空。
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly reconnectAttempts = new Map<string, number>()
+  private readonly starting = new Set<string>()
 
-  constructor(options: { ctx: Context; stateDir: string; log: (line: string) => void; engineConfig: EngineConfig; hostUpdateDisabled?: boolean }) {
+  constructor(options: { ctx: Context; stateDir: string; log: (line: string) => void; engineConfig: EngineConfig }) {
     this.ctx = options.ctx
     this.engineConfig = options.engineConfig
     this.stateDir = options.stateDir
-    this.hostUpdateDisabled = options.hostUpdateDisabled === true
     this.file = join(options.stateDir, 'channels.json')
     this.sessions = new SessionMapStore(join(options.stateDir, 'sessions.json'))
     this.log = options.log
@@ -326,7 +386,10 @@ export class ChannelManager {
     this.engine = new ImEngine(options.ctx, this.sessions, seen, options.engineConfig, options.log, (accountId, msg) => {
       this.requestAuthorization(accountId, msg)
       return replyText('未授权：请管理员在设置 → IM助理 中批准你的访问。')
-    }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'))
+    }, (accountId) => this.accountEngineConfig(accountId), (accountId) => this.store.channels[accountId]?.privateAccess === 'all' ? 'all' : 'approved', (accountId) => normalizeCommandPermissions(this.store.channels[accountId]?.commandPermissions), join(options.stateDir, 'deferred-delivery.json'), undefined, join(options.stateDir, 'topic-titles.json'), join(options.stateDir, 'topic-openings.json'), (accountId) => {
+      const account = this.store.channels[accountId]
+      return account !== undefined && account.platform === 'telegram' && account.enabled !== false
+    })
     for (const [channelId, users] of Object.entries(this.store.allowlist)) {
       for (const userId of users) this.engine.addAllowed(channelId, userId)
     }
@@ -434,31 +497,110 @@ export class ChannelManager {
       agentPreset: state.agentPreset || this.engineConfig.agentPreset || 'standard',
       commandPermissions: normalizeCommandPermissions(state.commandPermissions),
       privateAccess: state.privateAccess === 'all' ? 'all' : 'approved',
+      freeChatGroups: platform === 'telegram' ? this.accountFreeChatGroups(state) : [],
+      legacyAllGroupsBypass: platform === 'telegram' && state.freeChatGroups === undefined && config.mentionPolicy === 'always',
+      thinkingDisplayMode: platform === 'telegram'
+        ? state.thinkingDisplayMode ?? this.engineConfig.thinkingDisplay?.mode ?? 'off'
+        : 'off',
       sendMode: normalizeSendMode(state.sendMode),
       segmentReply: segmentSupported && (state.segmentReply ?? this.engineConfig.segmentReply) === true,
       segmentReplySupported: segmentSupported,
       segmentDelayMinSecs: segmentDelay.min,
       segmentDelayMaxSecs: segmentDelay.max,
       sessionIdleMinutes: normalizeIdleMinutes(state.sessionIdleMinutes) ?? 0,
+      topicNaming: platform === 'telegram' ? this.accountTopicMode(state) : 'off',
       proxyMode: supportsProxy(platform) && (config.proxyMode === 'direct' || config.proxyMode === 'custom') ? config.proxyMode : 'inherit',
       proxyConfigured: supportsProxy(platform) && config.proxyMode === 'custom'
         ? this.proxyUrlCache.has(accountId)
         : supportsProxy(platform) && Boolean(config.proxyUrlRef || config.proxyUrl),
       ...(supportsProxy(platform) && this.proxyUrlCache.has(accountId) ? { proxyUrl: this.proxyUrlCache.get(accountId)! } : {}),
+      ...(platform === 'telegram' ? {
+        mentionPolicy: config.mentionPolicy === 'always' && (state.freeChatGroups === undefined || config.mentionPolicyExplicit === 'true') ? 'always' : 'addressed',
+      } : {}),
+      ...((platform === 'feishu' || platform === 'lark') ? {
+        thinkingDisplay: config.thinkingDisplay === 'true'
+          ? true
+          : (config.thinkingDisplay === 'false'
+            ? false
+            : (this.engineConfig.thinkingDisplay?.mode === 'collapsed')),
+      } : {}),
+      ...((platform === 'feishu' || platform === 'lark') ? {
+        threadSessions: config.threadSessions === 'true',
+      } : {}),
+      ...(platform === 'wecom' && config.wsUrl ? {
+        wsUrl: config.wsUrl,
+      } : {}),
       lastCheckedAt: state.lastCheckedAt,
     }
   }
 
-  channelSessions() {
-    const groups = new Map(CHANNEL_ORDER.map(id => [id, {
-      id,
-      label: CHANNEL_META[id].label,
-      sessions: [] as SessionRecord[],
-    }]))
-    for (const item of this.sessions.list()) {
-      groups.get(this.platformOf(item.channel, this.store.channels[item.channel]))?.sessions.push(item)
+  accountGroupLabel(accountId: string, state: ChannelState | undefined, multiAccount: boolean): string {
+    const platform = this.platformOf(accountId, state)
+    const platformLabel = CHANNEL_META[platform]?.label ?? platform
+    if (!multiAccount) return platformLabel
+    if (state && typeof this.accountView === 'function') {
+      try {
+        const view = this.accountView(accountId, state)
+        if (!view.autoName && view.name) {
+          return `${platformLabel} · ${view.name}`
+        }
+        if (view.nameOrdinal) {
+          return `${platformLabel} · #${view.nameOrdinal}`
+        }
+      } catch {
+        // fallback below
+      }
     }
-    return [...groups.values()].filter((group) => group.sessions.length > 0)
+    const rawName = state?.name?.trim()
+    if (rawName) return `${platformLabel} · ${rawName}`
+    return `${platformLabel} · ${accountId}`
+  }
+
+  channelSessions(): ChannelSessionGroup[] {
+    const channelStore = this.store.channels
+    const platformAccounts = new Map<ChannelId, string[]>()
+    for (const [accountId, state] of Object.entries(channelStore)) {
+      const platform = this.platformOf(accountId, state)
+      const list = platformAccounts.get(platform) ?? []
+      list.push(accountId)
+      platformAccounts.set(platform, list)
+    }
+
+    const accountGroups = new Map<string, ChannelSessionGroup>()
+    for (const platform of CHANNEL_ORDER) {
+      const accounts = platformAccounts.get(platform) ?? []
+      const isMulti = accounts.length > 1
+      for (const accountId of accounts) {
+        const state = channelStore[accountId]
+        accountGroups.set(accountId, {
+          id: platform,
+          accountId,
+          platform,
+          label: this.accountGroupLabel(accountId, state, isMulti),
+          sessions: [],
+        })
+      }
+    }
+
+    for (const item of this.sessions.list()) {
+      const accountId = item.channel
+      let group = accountGroups.get(accountId)
+      if (!group) {
+        const platform = this.platformOf(accountId, channelStore[accountId])
+        const platformLabel = CHANNEL_META[platform]?.label ?? platform
+        group = {
+          id: platform,
+          accountId,
+          platform,
+          label: platformLabel,
+          sessions: [],
+        }
+        accountGroups.set(accountId, group)
+      }
+      group.sessions.push(item)
+    }
+
+    return [...accountGroups.values()].filter((group) => group.sessions.length > 0)
   }
 
   async connect(id: ChannelId, config?: Record<string, string>, settings?: Record<string, unknown>): Promise<{ ok: boolean; error?: string; accountId?: string; created?: boolean; newIdentity?: boolean }> {
@@ -479,6 +621,21 @@ export class ChannelManager {
         if (hosts !== undefined) incoming.additionalImageHosts = parseAdditionalImageHosts(hosts).join('\n')
       } catch {
         return { ok: false, error: '图片扩展主机配置无效：请填写精确域名，不要包含通配符、URL、端口或 IP 地址。' }
+      }
+    }
+    if (id === 'wecom' && Object.hasOwn(incoming, 'wsUrl')) {
+      const rawWsUrl = incoming.wsUrl
+      if (rawWsUrl !== undefined) {
+        const trimmed = typeof rawWsUrl === 'string' ? rawWsUrl.trim() : ''
+        if (trimmed) {
+          try {
+            incoming.wsUrl = validateWecomWsUrl(trimmed)!
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+          }
+        } else {
+          delete incoming.wsUrl
+        }
       }
     }
     const normalized = await this.normalizeAccountSettings(id, settings, prev)
@@ -505,11 +662,14 @@ export class ChannelManager {
       agentPreset: normalized.settings.agentPreset,
       commandPermissions: normalized.settings.commandPermissions,
       privateAccess: normalized.settings.privateAccess,
+      ...(normalized.settings.freeChatGroups !== undefined ? { freeChatGroups: normalized.settings.freeChatGroups } : {}),
+      ...(normalized.settings.thinkingDisplayMode !== undefined ? { thinkingDisplayMode: normalized.settings.thinkingDisplayMode } : {}),
       sendMode: normalized.settings.sendMode,
       ...(normalized.settings.segmentReply !== undefined ? { segmentReply: normalized.settings.segmentReply } : {}),
       ...(normalized.settings.segmentDelayMinSecs !== undefined ? { segmentDelayMinSecs: normalized.settings.segmentDelayMinSecs } : {}),
       ...(normalized.settings.segmentDelayMaxSecs !== undefined ? { segmentDelayMaxSecs: normalized.settings.segmentDelayMaxSecs } : {}),
       ...(normalized.settings.sessionIdleMinutes !== undefined ? { sessionIdleMinutes: normalized.settings.sessionIdleMinutes } : {}),
+      ...(normalized.settings.topicNaming !== undefined ? { topicNaming: normalized.settings.topicNaming } : {}),
       enabled: true,
       receiveEnabled: true,
       config: nextConfig,
@@ -617,7 +777,8 @@ export class ChannelManager {
         register(route: {
           kind: string
           path: string
-          handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void
+          auth: 'required'
+          handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, peer?: { principal: { kind: string } }) => void
         }): (() => void) | void
       }
     }).webServer
@@ -684,32 +845,6 @@ export class ChannelManager {
           send(405, { ok: false, error: 'method not allowed' })
           return
         }
-        if (parts[2] === 'online-update' && parts.length === 3) {
-          if (method === 'GET' || method === 'HEAD') {
-            send(200, method === 'HEAD' ? undefined : {
-              ok: true,
-              enabled: this.isUpdateEnabled(),
-              locked: this.isHostUpdateDisabled(),
-            })
-            return
-          }
-          if (method === 'POST') {
-            if (this.isHostUpdateDisabled()) {
-              send(403, { ok: false, error: '在线更新已被宿主配置锁定禁用' })
-              return
-            }
-            const body = await readBody()
-            if (!body || typeof body.enabled !== 'boolean') {
-              send(400, { ok: false, error: 'enabled 必须是布尔值' })
-              return
-            }
-            const enabled = await this.setOnlineUpdate(body.enabled)
-            send(200, { ok: true, enabled })
-            return
-          }
-          send(405, { ok: false, error: 'method not allowed' })
-          return
-        }
         if (parts[2] === 'task-tree-sessions' && parts.length === 3) {
           if (method === 'GET' || method === 'HEAD') {
             send(200, method === 'HEAD' ? undefined : { ok: true, enabled: this.getTaskTreeSessions() })
@@ -738,6 +873,7 @@ export class ChannelManager {
               permissions: this.permissionOptions(),
               agentPresets: await this.agentPresetOptions(),
               agentPreset: this.engineConfig.agentPreset || 'standard',
+              topicNaming: this.topicNamingDefault(),
               providers: await this.listModelCatalog(),
             })
             return
@@ -910,20 +1046,28 @@ export class ChannelManager {
     const dispose = webServer.register({
       kind: 'prefix',
       path: basePath,
-      handler: async (req, res) => {
+      auth: 'required',
+      handler: async (req, res, peer) => {
         try {
-          // 动态读取活动服务，并保留 requestRejection 的 this 绑定。
-          const connection = (typeof ctx.get === 'function' ? ctx.get('connection') : undefined) as {
-            requestRejection?: (request: { headers: typeof req.headers }) => 401 | 403 | undefined
-          } | undefined
-          if (typeof connection?.requestRejection !== 'function') {
-            send(res, 503, { ok: false, error: '宿主认证服务尚未就绪或版本不支持；请稍后重试或升级宿主。 / Retry or upgrade DSH to enable authenticated management.' })
-            return
-          }
-          const rejection = connection.requestRejection(req)
-          if (rejection !== undefined) {
-            send(res, rejection, { ok: false, error: rejection === 401 ? '请先登录 DSH / Sign in to DSH first' : '宿主拒绝此 Host 或跨站请求 / Host or cross-site request forbidden' })
-            return
+          if (peer !== undefined) {
+            if (peer.principal?.kind !== 'owner') {
+              send(res, 403, { ok: false, error: '仅宿主所有者可管理 IM 账号 / Only the host owner can manage IM accounts' })
+              return
+            }
+          } else {
+            // 旧版宿主不传入 Peer，继续使用其认证服务并保留 this 绑定。
+            const connection = (typeof ctx.get === 'function' ? ctx.get('connection') : undefined) as {
+              requestRejection?: (request: { headers: typeof req.headers }) => 401 | 403 | undefined
+            } | undefined
+            if (typeof connection?.requestRejection !== 'function') {
+              send(res, 503, { ok: false, error: '宿主认证服务尚未就绪或版本不支持；请稍后重试或升级宿主。 / Retry or upgrade DSH to enable authenticated management.' })
+              return
+            }
+            const rejection = connection.requestRejection(req)
+            if (rejection !== undefined) {
+              send(res, rejection, { ok: false, error: rejection === 401 ? '请先登录 DSH / Sign in to DSH first' : '宿主拒绝此 Host 或跨站请求 / Host or cross-site request forbidden' })
+              return
+            }
           }
           const requestError = validateApiMutation(req)
           if (requestError) { send(res, requestError.status, { ok: false, error: requestError.error }); return }
@@ -945,6 +1089,9 @@ export class ChannelManager {
 
   disposeApi(): void {
     this.disposed = true
+    for (const timer of this.reconnectTimers.values()) clearTimeout(timer)
+    this.reconnectTimers.clear()
+    this.reconnectAttempts.clear()
     this.diagnosticAbort.abort()
     for (const dispose of this.apiDisposers) dispose()
     this.apiDisposers = []
@@ -992,22 +1139,6 @@ export class ChannelManager {
     return enabled
   }
 
-  isHostUpdateDisabled(): boolean {
-    return this.hostUpdateDisabled
-  }
-
-  isUpdateEnabled(): boolean {
-    if (this.hostUpdateDisabled) return false
-    return this.store.onlineUpdate !== false
-  }
-
-  async setOnlineUpdate(enabled: boolean): Promise<boolean> {
-    if (typeof enabled !== 'boolean') throw new Error('enabled 必须是布尔值')
-    if (this.hostUpdateDisabled) throw new Error('在线更新已被宿主配置锁定禁用')
-    this.store.onlineUpdate = enabled
-    this.flush()
-    return enabled
-  }
 
   currentAssistant(): AssistantModel | undefined {
     return normalizeAssistantModel(this.store.assistant ?? this.engineConfig)
@@ -1033,8 +1164,12 @@ export class ChannelManager {
           return { ok: false, error: '手动配置代理时必须填写代理地址' }
         }
       }
+      const previousMentionPolicy = state.config?.mentionPolicy === 'always' && (state.freeChatGroups === undefined || state.config?.mentionPolicyExplicit === 'true') ? 'always' : 'addressed'
       const normalized = await this.normalizeAccountSettings(platform, input, state)
       if (!normalized.ok) return normalized
+      const freeChatGroupsChanged = platform === 'telegram' && input.freeChatGroups !== undefined
+        && (JSON.stringify(this.accountFreeChatGroups(state)) !== JSON.stringify(normalized.settings.freeChatGroups)
+          || state.freeChatGroups === undefined && state.config?.mentionPolicy === 'always')
       const previousCwd = normalizeWorkspacePath(state.cwd) ?? this.currentWorkspace()
       const previousPreset = state.agentPreset || this.engineConfig.agentPreset || 'standard'
       const presetChanged = previousPreset !== normalized.settings.agentPreset
@@ -1055,9 +1190,12 @@ export class ChannelManager {
       state.permission = normalized.settings.permission
       state.commandPermissions = normalized.settings.commandPermissions
       state.privateAccess = normalized.settings.privateAccess
+      if (normalized.settings.freeChatGroups !== undefined) state.freeChatGroups = normalized.settings.freeChatGroups
+      if (normalized.settings.thinkingDisplayMode !== undefined) state.thinkingDisplayMode = normalized.settings.thinkingDisplayMode
       // 发送方式按注入时机读取，不需要重载会话。
       state.sendMode = normalized.settings.sendMode
       if (normalized.settings.sessionIdleMinutes !== undefined) state.sessionIdleMinutes = normalized.settings.sessionIdleMinutes
+      if (normalized.settings.topicNaming !== undefined) state.topicNaming = normalized.settings.topicNaming
       if (normalized.settings.segmentReply !== undefined) state.segmentReply = normalized.settings.segmentReply
       if (normalized.settings.segmentDelayMinSecs !== undefined) state.segmentDelayMinSecs = normalized.settings.segmentDelayMinSecs
       if (normalized.settings.segmentDelayMaxSecs !== undefined) state.segmentDelayMaxSecs = normalized.settings.segmentDelayMaxSecs
@@ -1088,9 +1226,60 @@ export class ChannelManager {
           this.proxyUrlCache.delete(accountId)
         }
       }
+      const hasMentionPolicySettings = platform === 'telegram' && (
+        Object.hasOwn(input, 'mentionPolicy') || Object.hasOwn(input, 'freeChatGroups')
+      )
+      const requestedMentionPolicy = input.mentionPolicy === undefined
+        ? (input.freeChatGroups !== undefined ? 'addressed' : previousMentionPolicy)
+        : (input.mentionPolicy === 'always' ? 'always' : 'addressed')
+      const mentionPolicyChanged = hasMentionPolicySettings && requestedMentionPolicy !== previousMentionPolicy
+      if (hasMentionPolicySettings) {
+        const config = { ...(state.config ?? {}) }
+        if (input.mentionPolicy === 'always') { config.mentionPolicy = 'always'; config.mentionPolicyExplicit = 'true' }
+        else if (input.mentionPolicy !== undefined || input.freeChatGroups !== undefined) { delete config.mentionPolicy; delete config.mentionPolicyExplicit }
+        if (input.freeChatGroups !== undefined) delete config.freeChatGroups
+        state.config = config
+      }
+      const hasThinkingDisplaySetting = (platform === 'feishu' || platform === 'lark') && Object.hasOwn(input, 'thinkingDisplay')
+      if (hasThinkingDisplaySetting) {
+        const config = { ...(state.config ?? {}) }
+        if (input.thinkingDisplay === true) config.thinkingDisplay = 'true'
+        else if (input.thinkingDisplay === false) config.thinkingDisplay = 'false'
+        else delete config.thinkingDisplay
+        state.config = config
+      }
+      const hasThreadSessionsSetting = (platform === 'feishu' || platform === 'lark') && Object.hasOwn(input, 'threadSessions')
+      let threadSessionsChanged = false
+      if (hasThreadSessionsSetting) {
+        const previousThreadSessions = state.config?.threadSessions === 'true'
+        const requestedThreadSessions = input.threadSessions === true || input.threadSessions === 'true'
+        threadSessionsChanged = requestedThreadSessions !== previousThreadSessions
+        const config = { ...(state.config ?? {}) }
+        if (requestedThreadSessions) config.threadSessions = 'true'
+        else delete config.threadSessions
+        state.config = config
+      }
+      const hasWecomWsUrlSetting = platform === 'wecom' && Object.hasOwn(input, 'wsUrl')
+      let wecomWsUrlChanged = false
+      if (hasWecomWsUrlSetting) {
+        const previousWsUrl = state.config?.wsUrl
+        let nextWsUrl: string | undefined
+        if (typeof input.wsUrl === 'string' && input.wsUrl.trim()) {
+          try {
+            nextWsUrl = validateWecomWsUrl(input.wsUrl)
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+          }
+        }
+        wecomWsUrlChanged = nextWsUrl !== previousWsUrl
+        const config = { ...(state.config ?? {}) }
+        if (nextWsUrl) config.wsUrl = nextWsUrl
+        else delete config.wsUrl
+        state.config = config
+      }
       this.flush()
       if (reloadSessions) await this.engine.reloadChannel(accountId, { resetSessions })
-      if (proxyChanged && this.running.has(accountId)) await this.startOne(accountId)
+      if ((proxyChanged || mentionPolicyChanged || freeChatGroupsChanged || threadSessionsChanged || wecomWsUrlChanged) && this.running.has(accountId)) await this.startOne(accountId)
       return { ok: true, account: this.accountView(accountId, state) }
     })
   }
@@ -1363,7 +1552,8 @@ export class ChannelManager {
       const message = error instanceof Error ? error.message : String(error)
       this.log(`[manager] 启动 ${id} 失败: ${message}`)
       if (state) {
-        state.lastError = '连接失败，请查看本机日志'
+        // 一次瞬时失败不等于账号报废：只要渠道仍启用就排队自动重连，用户不必再点一次。
+        state.lastError = this.scheduleReconnect(id) ? '连接失败，正在自动重连' : '连接失败，请查看本机日志'
         this.flush()
       }
       throw error
@@ -1374,15 +1564,68 @@ export class ChannelManager {
       state.lastError = undefined
       this.flush()
     }
+    this.cancelReconnect(id)
     this.log(`[manager] ${id} 已启动：${adapter.status()}`)
   }
 
   private async stopOne(id: string): Promise<void> {
+    // 显式停止（用户关闭接收 / 断开 / 删除 / 插件卸载）必须优先于自动重连。
+    this.cancelReconnect(id)
     const adapter = this.running.get(id)
     if (!adapter) return
     this.engine.unregister(id)
     this.running.delete(id)
     await Promise.resolve(adapter.stop()).catch(() => undefined)
+  }
+
+  /**
+   * 启动失败后的自动重连：指数退避、带抖动，直到成功或账号被显式停止。
+   * 返回是否已排队重试，调用方据此决定给用户看的错误文案。
+   *
+   * 为什么不能只靠轮询循环里的 3s 重试：那只覆盖「已经连上之后」的抖动。
+   * 启动阶段的 getMe 只尝试一次，一次 fetch failed 就会让整个渠道永久停摆，
+   * 用户必须在设置页反复点「重新连接」——这正是本节要消灭的行为。
+   */
+  private scheduleReconnect(id: string): boolean {
+    if (this.disposed) return false
+    const state = this.store.channels[id]
+    if (!state?.enabled || state.receiveEnabled === false) return false
+    const attempt = (this.reconnectAttempts.get(id) ?? 0) + 1
+    this.reconnectAttempts.set(id, attempt)
+    const delay = reconnectDelayMs(attempt)
+    const previous = this.reconnectTimers.get(id)
+    if (previous) clearTimeout(previous)
+    const timer = setTimeout(() => {
+      if (this.reconnectTimers.get(id) === timer) this.reconnectTimers.delete(id)
+      void this.retryStart(id)
+    }, delay)
+    ;(timer as { unref?: () => void }).unref?.()
+    this.reconnectTimers.set(id, timer)
+    this.log(`[manager] ${id} 将在 ${Math.round(delay / 1000)}s 后自动重连（第 ${attempt} 次）`)
+    return true
+  }
+
+  private async retryStart(id: string): Promise<void> {
+    if (this.disposed || this.running.has(id) || this.starting.has(id)) return
+    const state = this.store.channels[id]
+    if (!state?.enabled || state.receiveEnabled === false) return
+    this.starting.add(id)
+    try {
+      // 与手动操作走同一条串行队列，避免自动重连和用户点击交叉启动。
+      await this.channelOperations.run(id, () => this.startOne(id))
+    } catch {
+      // startOne 已经记录失败并排好下一次退避；这里只兜住没有排上的情况，保证重试链不断。
+      if (!this.reconnectTimers.has(id)) this.scheduleReconnect(id)
+    } finally {
+      this.starting.delete(id)
+    }
+  }
+
+  private cancelReconnect(id: string): void {
+    const timer = this.reconnectTimers.get(id)
+    if (timer) clearTimeout(timer)
+    this.reconnectTimers.delete(id)
+    this.reconnectAttempts.delete(id)
   }
 
   private async persistSecrets(platform: ChannelId, id: string, config: Record<string, string>): Promise<Record<string, string>> {
@@ -1406,6 +1649,12 @@ export class ChannelManager {
       const ref = out[`${key}Ref`] || credentialRef(id, key)
       const value = await this.vault.resolve(ref)
       if (value) out[key] = value
+    }
+    const state = this.store.channels[id]
+    if (platform === 'telegram' && state?.freeChatGroups !== undefined) {
+      out.freeChatGroups = this.accountFreeChatGroups(state).join('\n')
+      // An explicit list (including []) replaces legacy all-group bypass, never widens it.
+      if (state.config?.mentionPolicyExplicit !== 'true') delete out.mentionPolicy
     }
     if (platform === 'weixin') {
       const token = await this.vault.resolve(credentialRef(id, 'botToken'))
@@ -1443,7 +1692,6 @@ export class ChannelManager {
         sidebarEntry: typeof parsed.sidebarEntry === 'boolean'
           ? parsed.sidebarEntry
           : (parsed.entryLocation ? parsed.entryLocation !== 'settings' : undefined),
-        onlineUpdate: typeof parsed.onlineUpdate === 'boolean' ? parsed.onlineUpdate : undefined,
         taskTreeSessions: typeof parsed.taskTreeSessions === 'boolean' ? parsed.taskTreeSessions : undefined,
       }
     } catch (error) {
@@ -1514,7 +1762,7 @@ export class ChannelManager {
     return ordinal
   }
 
-  private async normalizeAccountSettings(platform: ChannelId, input: Record<string, unknown>, previous: ChannelState): Promise<{ ok: true; settings: { name: string; nameOrdinal: number; assistant: AssistantModel; agentPreset: string; cwd: string; permission: PermissionPreset; commandPermissions: CommandPermissions; privateAccess: 'approved' | 'all'; sendMode: SendMode; sessionIdleMinutes?: number; segmentReply?: boolean; segmentDelayMinSecs?: number; segmentDelayMaxSecs?: number } } | { ok: false; error: string }> {
+  private async normalizeAccountSettings(platform: ChannelId, input: Record<string, unknown>, previous: ChannelState): Promise<{ ok: true; settings: { name: string; nameOrdinal: number; assistant: AssistantModel; agentPreset: string; cwd: string; permission: PermissionPreset; commandPermissions: CommandPermissions; privateAccess: 'approved' | 'all'; sendMode: SendMode; freeChatGroups?: string[]; thinkingDisplayMode?: ThinkingDisplayMode; sessionIdleMinutes?: number; topicNaming?: TopicMode; segmentReply?: boolean; segmentDelayMinSecs?: number; segmentDelayMaxSecs?: number } } | { ok: false; error: string }> {
     const agentPreset = input.agentPreset ?? previous.agentPreset ?? this.engineConfig.agentPreset ?? 'standard'
     if (typeof agentPreset !== 'string' || !agentPreset.trim()) return { ok: false, error: '请选择 Agent 预设' }
     if (input.agentPreset !== undefined) {
@@ -1536,8 +1784,25 @@ export class ChannelManager {
     const permission = normalizePermission(input.permission ?? previous.permission ?? this.currentPermission(), this.permissionPresets().names)
     if (!permission) return { ok: false, error: '请选择权限' }
     const privateAccess = input.privateAccess === 'all' || (input.privateAccess === undefined && previous.privateAccess === 'all') ? 'all' : 'approved'
+    const freeChatGroupsInput = platform !== 'telegram' && typeof input.freeChatGroups === 'string'
+      ? previous.freeChatGroups
+      : input.freeChatGroups === undefined ? previous.freeChatGroups : input.freeChatGroups
+    const parsedGroups = typeof freeChatGroupsInput === 'string'
+      ? parseChatIdList(freeChatGroupsInput).filter(id => /^-[1-9]\d{0,19}$/.test(id))
+      : freeChatGroupsInput
+    const freeChatGroups = parsedGroups === undefined ? undefined : normalizeFreeChatGroups(parsedGroups)
+    if (freeChatGroupsInput !== undefined && freeChatGroups === undefined) return { ok: false, error: '群聊免 @ 配置无效：请填写最多 100 个负整数 Telegram 群 ID' }
+    const thinkingDisplayMode = input.thinkingDisplayMode === undefined ? previous.thinkingDisplayMode : input.thinkingDisplayMode
+    if (thinkingDisplayMode !== undefined && thinkingDisplayMode !== 'off' && thinkingDisplayMode !== 'collapsed') return { ok: false, error: '思考过程展示模式无效' }
+    if (platform !== 'telegram' && ((freeChatGroups?.length ?? 0) > 0 || thinkingDisplayMode === 'collapsed')) return { ok: false, error: '当前渠道不支持群聊免 @ 或思考过程展示' }
     const sendMode = normalizeSendMode(input.sendMode === undefined ? previous.sendMode : input.sendMode)
     const sessionIdleMinutes = normalizeIdleMinutes(input.sessionIdleMinutes) ?? previous.sessionIdleMinutes
+    // 话题命名仅 Telegram 账号可用；未传沿用已有值，显式传值必须精确匹配三种策略。
+    const requestedTopicNaming = input.topicNaming === undefined ? previous.topicNaming : input.topicNaming
+    if (requestedTopicNaming !== undefined && normalizeTopicMode(requestedTopicNaming) === undefined) {
+      return { ok: false, error: '话题命名策略无效' }
+    }
+    const topicNaming = platform === 'telegram' ? normalizeTopicMode(requestedTopicNaming) : undefined
     // 未传就从状态里沿用；显式传布尔值才覆盖，避免旧客户端保存时把开关打回默认。
     // 只有已开放分段回复的渠道才保存开关，未验证渠道一律记为关闭。
     const segmentReply = channelSupportsSegmentReply(platform)
@@ -1554,7 +1819,7 @@ export class ChannelManager {
     if ([...trimmed].length > ACCOUNT_REMARK_LIMIT) return { ok: false, error: `账号备注不能超过 ${ACCOUNT_REMARK_LIMIT} 个字符` }
     if (/[\u0000-\u001F\u007F]/.test(trimmed)) return { ok: false, error: '账号备注不能包含换行或控制字符' }
     const name = trimmed || autoAccountName(platform, nameOrdinal)
-    return { ok: true, settings: { name, nameOrdinal, assistant, agentPreset, cwd, permission, privateAccess, sendMode, sessionIdleMinutes, segmentReply, segmentDelayMinSecs, segmentDelayMaxSecs, commandPermissions } }
+    return { ok: true, settings: { name, nameOrdinal, assistant, agentPreset, cwd, permission, privateAccess, sendMode, freeChatGroups, thinkingDisplayMode, sessionIdleMinutes, topicNaming, segmentReply, segmentDelayMinSecs, segmentDelayMaxSecs, commandPermissions } }
   }
 
   private accountIdFor(platform: ChannelId, config: Record<string, string>): string {
@@ -1596,6 +1861,22 @@ export class ChannelManager {
     return [{ id: this.engineConfig.agentPreset || 'standard' }]
   }
 
+  private accountFreeChatGroups(state: ChannelState): string[] {
+    return state.freeChatGroups !== undefined
+      ? normalizeFreeChatGroups(state.freeChatGroups) ?? []
+      : parseChatIdList(state.config?.freeChatGroups)
+  }
+
+  /** 账号生效的话题命名策略：显式账号策略 ?? 插件全局策略 ?? once。 */
+  private accountTopicMode(state?: ChannelState): TopicMode {
+    return normalizeTopicMode(state?.topicNaming) ?? this.topicNamingDefault()
+  }
+
+  /** 插件级话题命名默认值；绑定新账号时客户端据此展示继承后的有效策略。 */
+  topicNamingDefault(): TopicMode {
+    return normalizeTopicMode(this.engineConfig.topicNaming) ?? 'once'
+  }
+
   private accountEngineConfig(accountId: string): EngineConfig {
     const state = this.store.channels[accountId]
     if (!state) return this.engineConfig
@@ -1607,6 +1888,12 @@ export class ChannelManager {
       provider: assistant?.provider ?? this.engineConfig.provider,
       model: assistant?.model ?? this.engineConfig.model,
       reasoningEffort: assistant?.reasoningEffort,
+      ...(this.platformOf(accountId, state) === 'telegram' && state.thinkingDisplayMode !== undefined
+        ? { thinkingDisplay: { ...this.engineConfig.thinkingDisplay, mode: state.thinkingDisplayMode } }
+        : {}),
+      topicNaming: this.platformOf(accountId, state) === 'telegram'
+        ? this.accountTopicMode(state)
+        : this.engineConfig.topicNaming,
       permissionPreset: normalizePermission(state.permission, this.permissionPresets().names) ?? this.engineConfig.permissionPreset,
       sendMode: normalizeSendMode(state.sendMode),
       // 只有已验证逐条投递的渠道才真正生效，其他渠道即使旧配置里开了也不切分。
@@ -1615,6 +1902,13 @@ export class ChannelManager {
       segmentDelayMinSecs: this.segmentDelayRange(state).min,
       segmentDelayMaxSecs: this.segmentDelayRange(state).max,
       sessionIdleMinutes: normalizeIdleMinutes(state.sessionIdleMinutes) ?? 0,
+      thinkingDisplay: this.platformOf(accountId, state) === 'telegram'
+        ? { ...this.engineConfig.thinkingDisplay, mode: 'off' }
+        : state.config?.thinkingDisplay === 'true'
+        ? { ...this.engineConfig.thinkingDisplay, mode: 'collapsed' }
+        : (state.config?.thinkingDisplay === 'false'
+          ? { ...this.engineConfig.thinkingDisplay, mode: 'off' }
+          : this.engineConfig.thinkingDisplay),
     }
   }
 
@@ -1632,6 +1926,11 @@ export class ChannelManager {
   /** 分段回复的系统提示说明；未绑定或该账号没开启时返回空串，由引擎判断。 */
   segmentInstructionForSession(sessionId: string): string {
     return this.engine.segmentInstructionForSession(sessionId)
+  }
+
+  /** A live reply binding, not a claim that the current input was received over IM. */
+  replyChannelInstructionForSession(sessionId: string): string {
+    return this.engine.replyChannelInstructionForSession(sessionId)
   }
 
 
@@ -1685,11 +1984,11 @@ export class ChannelManager {
   }
 }
 
-function pairingSettings(input?: Record<string, unknown>): Record<string, string> {
+export function pairingSettings(input?: Record<string, unknown>): Record<string, string> {
   if (!input) return {}
   const out: Record<string, string> = {}
   if (input.commandPermissions !== undefined) out.__setting_commandPermissions = JSON.stringify(normalizeCommandPermissions(input.commandPermissions))
-  for (const key of ['name', 'provider', 'model', 'reasoningEffort', 'cwd', 'permission', 'privateAccess', 'sendMode', 'sessionIdleMinutes', 'segmentReply', 'segmentDelayMinSecs', 'segmentDelayMaxSecs', 'agentPreset']) {
+  for (const key of ['name', 'provider', 'model', 'reasoningEffort', 'cwd', 'permission', 'privateAccess', 'sendMode', 'sessionIdleMinutes', 'topicNaming', 'segmentReply', 'segmentDelayMinSecs', 'segmentDelayMaxSecs', 'agentPreset']) {
     const value = input[key]
     if (value !== undefined && value !== null) out[`__setting_${key}`] = String(value)
   }

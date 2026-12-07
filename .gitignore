@@ -1,4 +1,5 @@
 node_modules/
+.local/
 dist/
 docs/*
 !docs/01-当前工作/
@@ -38,3 +39,7 @@ test-shots/
 .env
 .env.*
 secrets.json
+
+# Local build and repair outputs. Tracked lib artifacts remain versioned.
+artifacts/
+*.before-dsh-repair-*
